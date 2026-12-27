@@ -1,5 +1,6 @@
 // Limita intentos fallidos por IP en una ventana de tiempo (en memoria, suficiente para una sola instancia).
 // Los exitosos no cuentan, para que varias familias en el mismo internet no se bloqueen entre sí.
+// Una ruta puede hacer que un 200 también cuente con res.locals.cuentaIntento = true.
 function rateLimit({ windowMs, max, message }) {
   const hits = new Map();   // ip → { count, resetAt }
 
@@ -17,7 +18,7 @@ function rateLimit({ windowMs, max, message }) {
       res.set('Retry-After', Math.ceil((entry.resetAt - now) / 1000));
       return res.status(429).json({ error: message });
     }
-    res.on('finish', () => { if (res.statusCode < 400) entry.count--; });
+    res.on('finish', () => { if (res.statusCode < 400 && !res.locals.cuentaIntento) entry.count--; });
     next();
   };
 }

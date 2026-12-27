@@ -1,19 +1,33 @@
-const jwt = require('jsonwebtoken');
+const jwt  = require('jsonwebtoken');
+const pool = require('../db/pool');
+const { sello } = require('./cuentas');
 
-// Verifica que el token JWT sea válido
-function auth(req, res, next) {
+// Verifica que el token sea válido y que la cuenta siga vigente: si se cambió la contraseña,
+// se quitó el acceso o el alumno pasó a otro padre, se nota en la siguiente petición
+async function auth(req, res, next) {
   const header = req.headers['authorization'];
   if (!header) return res.status(401).json({ error: 'Sin token' });
 
-  const token = header.split(' ')[1];   // "Bearer <token>"
+  let datos;
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-    // Con contraseña temporal solo se puede hacer una cosa: cambiarla
-    if (req.user.debe_cambiar && req.originalUrl.split('?')[0] !== '/api/auth/cambiar-pass')
-      return res.status(403).json({ error: 'Debes cambiar tu contraseña temporal' });
-    next();
+    datos = jwt.verify(header.split(' ')[1], process.env.JWT_SECRET);   // "Bearer <token>"
   } catch {
-    res.status(401).json({ error: 'Token inválido o expirado' });
+    return res.status(401).json({ error: 'Token inválido o expirado' });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      'SELECT password, rol, confirmada, num_control_responsable, id_instructor FROM usuarios WHERE id_usuario = $1',
+      [datos.id_usuario ?? null]
+    );
+    const cuenta = rows[0];
+    if (!cuenta || !cuenta.confirmada || sello(cuenta.password) !== datos.sello)
+      return res.status(401).json({ error: 'Tu sesión terminó' });
+    req.user = { ...datos, rol: cuenta.rol, id_responsable: cuenta.num_control_responsable, id_instructor: cuenta.id_instructor };
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error del servidor' });
   }
 }
 

@@ -2,7 +2,7 @@ const router  = require('express').Router();
 const pool    = require('../db/pool');
 const { auth, allow } = require('../middleware/auth');
 const { puedeTocarAlumno } = require('../middleware/propiedad');
-const { generarPassTemporal } = require('../middleware/passTemporal');
+const { mismoNombre } = require('../middleware/cuentas');
 
 // Un ID nunca se reutiliza: los tutores y pagos de alumnos borrados se conservan como historial,
 // y un alumno nuevo con el mismo ID los heredaría
@@ -24,27 +24,39 @@ async function siguienteIdLibre(client, solicitado) {
   throw new Error('Sin IDs disponibles');
 }
 
-// Crea tutor + cuenta nuevos y regresa la contraseña temporal (se muestra una sola vez)
-async function crearTutor(client, resp_id, username, { nombre, telefono, direccion }) {
+// Da de alta al padre. Su cuenta la crea él mismo, con el nombre de su hijo
+async function crearTutor(client, resp_id, { nombre, telefono, direccion }) {
   await client.query(
     `INSERT INTO responsables (num_control, nombre, telefono, direccion)
      VALUES ($1, $2, $3, $4)`,
     [resp_id, nombre, telefono || '', direccion || '']
   );
-  const bcrypt = require('bcrypt');
-  const password_temporal = generarPassTemporal();
-  const hash = await bcrypt.hash(password_temporal, 10);
-  await client.query(
-    `INSERT INTO usuarios (username, password, rol, num_control_responsable, debe_cambiar)
-     VALUES ($1, $2, 'responsable', $3, true)`,
-    [username, hash, resp_id]
+}
+
+// Un padre que se quedó sin hijos ya no necesita acceso (su historial se conserva).
+// Si era la misma persona en dos fichas, la cuenta que creó se pasa a la que queda.
+async function cerrarSiQuedoSinHijos(client, anterior, destino) {
+  const { rows: quedan } = await client.query(
+    'SELECT 1 FROM alumnos WHERE num_control_responsable = $1 LIMIT 1', [anterior]
   );
-  return password_temporal;
+  if (quedan.length) return;
+  const { rows } = await client.query(
+    `SELECT r.num_control, r.nombre, u.id_usuario, u.registrado_en
+     FROM responsables r LEFT JOIN usuarios u ON u.num_control_responsable = r.num_control
+     WHERE r.num_control IN ($1, $2)`, [anterior, destino]
+  );
+  const vieja = rows.find(r => r.num_control === anterior), nueva = rows.find(r => r.num_control === destino);
+  if (vieja.registrado_en && !nueva.registrado_en && mismoNombre(vieja.nombre, nueva.nombre)) {
+    await client.query('DELETE FROM usuarios WHERE num_control_responsable = $1', [destino]);
+    await client.query('UPDATE usuarios SET num_control_responsable = $1 WHERE id_usuario = $2', [destino, vieja.id_usuario]);
+  } else {
+    await client.query('DELETE FROM usuarios WHERE num_control_responsable = $1', [anterior]);
+  }
 }
 
 // POST /api/alumnos/registro-completo
-// El ID final y la contraseña temporal los decide el servidor y se regresan en la respuesta.
-// Con num_control_responsable el alumno se agrega a la cuenta de ese tutor, sin crear otra.
+// El ID final lo decide el servidor y se regresa en la respuesta.
+// Con num_control_responsable el alumno se vincula a ese padre; sin él se da de alta un padre nuevo.
 router.post('/registro-completo', auth, allow('admin','instructor'), async (req, res) => {
   const { nombre, fecha_nacimiento, id_cinta_actual,
           responsable_nombre, responsable_telefono, responsable_direccion,
@@ -61,18 +73,15 @@ router.post('/registro-completo', auth, allow('admin','instructor'), async (req,
     await client.query('BEGIN');
     const num_control = await siguienteIdLibre(client, req.body.num_control);
     let resp_id = num_control_responsable;
-    let password_temporal = null;
     if (resp_id) {
-      const { rows: cuenta } = await client.query(
-        'SELECT 1 FROM usuarios WHERE num_control_responsable = $1', [resp_id]
-      );
-      if (!cuenta.length) {
+      const { rows: tutor } = await client.query('SELECT 1 FROM responsables WHERE num_control = $1', [resp_id]);
+      if (!tutor.length) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ error: 'Tutor no encontrado' });
+        return res.status(404).json({ error: 'Padre no encontrado' });
       }
     } else {
       resp_id = `RESP-${num_control}`;
-      password_temporal = await crearTutor(client, resp_id, num_control, {
+      await crearTutor(client, resp_id, {
         nombre: responsable_nombre, telefono: responsable_telefono, direccion: responsable_direccion
       });
     }
@@ -88,7 +97,7 @@ router.post('/registro-completo', auth, allow('admin','instructor'), async (req,
        (req.body.dia_pago === 15 ? 15 : 1), parentesco || null]
     );
     await client.query('COMMIT');
-    res.status(201).json({ alumno: alumnoRows[0], password_temporal, message: 'Alumno registrado correctamente' });
+    res.status(201).json({ alumno: alumnoRows[0], message: 'Alumno registrado correctamente' });
   } catch (err) {
     await client.query('ROLLBACK');
     if (err.code === '23505') return res.status(409).json({ error: 'El ID o usuario ya existe' });
@@ -124,7 +133,6 @@ router.get('/', auth, async (req, res) => {
       query = `
         SELECT a.*, c.color AS cinta_color, c.nombre_grado,
                r.nombre AS responsable_nombre, r.telefono AS responsable_tel,
-               (SELECT u.username FROM usuarios u WHERE u.num_control_responsable = a.num_control_responsable LIMIT 1) AS usuario_login,
                cl.id_clase, cl.nombre AS clase_nombre, cl.dia_semana AS clase_dias,
                cl.hora_inicio AS clase_hora_inicio, cl.hora_fin AS clase_hora_fin
         FROM alumnos a
@@ -233,12 +241,12 @@ router.put('/:id', auth, allow('admin','instructor'), async (req, res) => {
   }
 });
 
-// PUT /api/alumnos/:id/tutor — cambia al alumno de tutor (parentesco). Sus pagos se van con él.
+// PUT /api/alumnos/:id/tutor — vincula al alumno con otro padre. Sus pagos se van con él.
 // Body: { num_control_responsable, parentesco } o { nuevo_tutor: { nombre, telefono }, parentesco }
 router.put('/:id/tutor', auth, allow('admin','instructor'), async (req, res) => {
   const { num_control_responsable, nuevo_tutor, parentesco } = req.body;
   if (!num_control_responsable && !nuevo_tutor?.nombre)
-    return res.status(400).json({ error: 'Indica el tutor' });
+    return res.status(400).json({ error: 'Indica el padre' });
 
   const client = await pool.connect();
   try {
@@ -253,28 +261,19 @@ router.put('/:id/tutor', auth, allow('admin','instructor'), async (req, res) => 
     const anterior = alumno[0].num_control_responsable;
 
     let destino = num_control_responsable;
-    let password_temporal = null;
-    let username = null;
     if (destino) {
-      const { rows: cuenta } = await client.query(
-        'SELECT 1 FROM usuarios WHERE num_control_responsable = $1', [destino]
-      );
-      if (!cuenta.length) {
+      const { rows: tutor } = await client.query('SELECT 1 FROM responsables WHERE num_control = $1', [destino]);
+      if (!tutor.length) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ error: 'Tutor no encontrado' });
+        return res.status(404).json({ error: 'Padre no encontrado' });
       }
     } else {
       // Los IDs son de máximo 20 caracteres; si el del alumno ya está ocupado se genera uno corto
-      const sufijo = Date.now().toString(36);
-      const { rows: respOcupado } = await client.query(
+      const { rows: ocupado } = await client.query(
         'SELECT 1 FROM responsables WHERE num_control = $1', [`RESP-${req.params.id}`]
       );
-      destino = respOcupado.length ? `RESP-${sufijo}` : `RESP-${req.params.id}`;
-      const { rows: userOcupado } = await client.query(
-        'SELECT 1 FROM usuarios WHERE LOWER(username) = LOWER($1)', [req.params.id]
-      );
-      username = userOcupado.length ? `T-${sufijo}` : req.params.id;
-      password_temporal = await crearTutor(client, destino, username, nuevo_tutor);
+      destino = ocupado.length ? `RESP-${Date.now().toString(36)}` : `RESP-${req.params.id}`;
+      await crearTutor(client, destino, nuevo_tutor);
     }
 
     await client.query(
@@ -287,48 +286,18 @@ router.put('/:id/tutor', auth, allow('admin','instructor'), async (req, res) => 
       [destino, req.params.id]
     );
 
-    // Si el tutor anterior se quedó sin alumnos, ya no necesita acceso (su historial se conserva)
-    if (anterior !== destino) {
-      const { rows: quedan } = await client.query(
-        'SELECT 1 FROM alumnos WHERE num_control_responsable = $1 LIMIT 1', [anterior]
-      );
-      if (!quedan.length)
-        await client.query('DELETE FROM usuarios WHERE num_control_responsable = $1', [anterior]);
-    }
+    if (anterior !== destino) await cerrarSiQuedoSinHijos(client, anterior, destino);
     const { rows: tutor } = await client.query(
-      `SELECT r.num_control, r.nombre, r.telefono,
-              (SELECT u.username FROM usuarios u WHERE u.num_control_responsable = r.num_control LIMIT 1) AS usuario_login
-       FROM responsables r WHERE r.num_control = $1`, [destino]
+      'SELECT num_control, nombre, telefono FROM responsables WHERE num_control = $1', [destino]
     );
     await client.query('COMMIT');
-    res.json({ tutor: tutor[0], username, password_temporal });
+    res.json({ tutor: tutor[0] });
   } catch (err) {
     await client.query('ROLLBACK');
     console.error(err);
-    res.status(500).json({ error: 'Error al cambiar de tutor' });
+    res.status(500).json({ error: 'Error al vincular al alumno' });
   } finally {
     client.release();
-  }
-});
-
-// POST /api/alumnos/:id/reset-acceso — genera una contraseña temporal nueva para la familia
-router.post('/:id/reset-acceso', auth, allow('admin'), async (req, res) => {
-  try {
-    const password_temporal = generarPassTemporal();
-    const bcrypt = require('bcrypt');
-    const hash = await bcrypt.hash(password_temporal, 10);
-    const { rows } = await pool.query(
-      `UPDATE usuarios u SET password=$1, debe_cambiar=true
-       FROM alumnos a
-       WHERE a.num_control=$2 AND u.num_control_responsable=a.num_control_responsable
-       RETURNING u.username`,
-      [hash, req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Cuenta no encontrada' });
-    res.json({ username: rows[0].username, password_temporal });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Error al generar la contraseña temporal' });
   }
 });
 
