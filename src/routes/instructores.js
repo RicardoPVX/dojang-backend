@@ -3,8 +3,8 @@ const pool    = require('../db/pool');
 const bcrypt  = require('bcrypt');
 const { auth, allow } = require('../middleware/auth');
 
-// GET /api/instructores
-router.get('/', auth, async (req, res) => {
+// GET /api/instructores — trae usuarios y contacto: no es para las familias
+router.get('/', auth, allow('admin','instructor'), async (req, res) => {
   try {
     const { rows } = await pool.query(`
       SELECT i.*, u.username, u.rol

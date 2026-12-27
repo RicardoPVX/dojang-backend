@@ -40,6 +40,8 @@ app.use('/api/lockers',     require('./routes/lockers'));
 app.use('/api/sedes',       require('./routes/sedes'));
 app.use('/api/equipo',     require('./routes/equipo'));
 app.use('/api/eventos',    require('./routes/eventos'));
+app.use('/api/familias',   require('./routes/familias'));
+app.use('/api/ajustes',    require('./routes/ajustes'));
 
 // ── Ruta de salud
 app.get('/health', (_, res) => res.json({ status: 'ok' }));

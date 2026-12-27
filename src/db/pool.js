@@ -9,4 +9,7 @@ const pool = new Pool({
   ssl: esLocal ? false : { rejectUnauthorized: false }
 });
 
+// Si la base corta una conexión inactiva solo se anota: sin esto se caería todo el servidor
+pool.on('error', (err) => console.error('Conexión perdida con la base:', err.message));
+
 module.exports = pool;
