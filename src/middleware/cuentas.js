@@ -64,6 +64,9 @@ const sello = (hash) => crypto.createHash('sha256').update(hash).digest('hex').s
 // Lo que recibe la página al entrar. nombre_visible trae el nombre del padre cuando la cuenta no tiene uno propio
 function sesionDe(user) {
   const nombre = user.nombre || user.nombre_visible || user.username;
+  // Los padres entran de vez en cuando y desde su propio teléfono: volver a escribir la contraseña cada día los aleja.
+  // Cambiarla o quitarles el acceso corta la sesión de inmediato. El panel de la escuela sigue venciendo el mismo día
+  const dura = user.rol === 'responsable' ? '90d' : '8h';
   const token = jwt.sign(
     {
       id_usuario:     user.id_usuario,
@@ -74,7 +77,7 @@ function sesionDe(user) {
       sello:          sello(user.password)
     },
     process.env.JWT_SECRET,
-    { expiresIn: '8h' }
+    { expiresIn: dura }
   );
   return { token, rol: user.rol, username: user.username, nombre, id_instructor: user.id_instructor || null };
 }
