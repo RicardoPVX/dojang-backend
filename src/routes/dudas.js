@@ -2,6 +2,7 @@ const router = require('express').Router();
 const pool   = require('../db/pool');
 const { auth, allow } = require('../middleware/auth');
 const { puedeTocarAlumno } = require('../middleware/propiedad');
+const push = require('../push');
 
 // POST /api/dudas — cualquier usuario autenticado (alumno/tutor) puede enviar una duda
 router.post('/', auth, async (req, res) => {
@@ -29,6 +30,8 @@ router.post('/', auth, async (req, res) => {
       [remitente, num_control, mensaje.trim(), alumno]
     );
     res.status(201).json(rows[0]);
+    push.luego('SELECT remitente, mensaje FROM dudas WHERE id_duda = $1 AND NOT leido', [rows[0].id_duda],
+      (x) => push.aMaestros({ titulo: 'Mensaje de ' + x.remitente, texto: x.mensaje, etiqueta: `duda-${rows[0].id_duda}` }));
   } catch (err) {
     console.error('Error al guardar duda:', err);
     res.status(500).json({ error: 'Error al enviar la duda' });

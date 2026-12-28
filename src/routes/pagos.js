@@ -1,6 +1,8 @@
 const router = require('express').Router();
 const pool   = require('../db/pool');
 const { auth, allow } = require('../middleware/auth');
+const push = require('../push');
+const { nombreMes } = require('../pagos/mensualidad');
 
 // Deja rastro de cada movimiento de dinero; recibe el pool o una transacción abierta
 function registrar(db, user, { id_pago, num_control_alumno, tipo, monto, concepto }) {
@@ -110,6 +112,11 @@ router.post('/', auth, allow('admin'), async (req, res) => {
 
     await client.query('COMMIT');
     res.status(201).json(rows[0]);
+    if (esMensualidad && num_control_alumno) push.luego(
+      `SELECT p.num_control_responsable, split_part(a.nombre,' ',1) AS nombre
+       FROM pagos p JOIN alumnos a ON a.num_control = p.num_control_alumno WHERE p.id_pago = $1`, [rows[0].id_pago],
+      (x) => push.aFamilia(x.num_control_responsable, { titulo: 'Pago registrado', texto: `Quedó pagada la mensualidad de ${nombreMes(parseInt(req.body.mes_correspondiente), anio)} de ${x.nombre}. Gracias.`, etiqueta: 'pago' })
+    );
   } catch (err) {
     await client.query('ROLLBACK');
     console.error(err);

@@ -1,8 +1,10 @@
 const router = require('express').Router();
 const pool   = require('../db/pool');
 const { auth, allow } = require('../middleware/auth');
+const { nombreMes, esMensualidad, situacion } = require('../pagos/mensualidad');
+const push = require('../push');
 
-// Un padre avisa que ya pagó una mensualidad vencida que sigue sin registrarse.
+// Un padre avisa que ya pagó una mensualidad vencida que sigue sin registrarse, o que la acaba de transferir.
 // El aviso no mueve dinero: deja de mostrarse solo, cuando el maestro registra el cobro.
 
 // GET /api/avisos-pago — la escuela ve los que faltan por revisar; un padre, los de sus hijos
@@ -22,36 +24,32 @@ router.get('/', auth, allow('admin','responsable'), async (req, res) => {
   }
 });
 
-// POST /api/avisos-pago — «ya pagué»: solo de un hijo suyo, de un mes vencido y sin cobro registrado
+// POST /api/avisos-pago — «ya pagué»: solo de un hijo suyo, de un mes vencido y sin cobro registrado.
+// Con { forma: 'transferencia' } también se puede antes de que venza, hasta la del mes que sigue
 router.post('/', auth, allow('responsable'), async (req, res) => {
   const { num_control_alumno, mes, anio } = req.body;
-  if (typeof num_control_alumno !== 'string' || !Number.isInteger(mes) || mes < 1 || mes > 12 ||
-      !Number.isInteger(anio) || anio < 2026 || anio > 2100)
-    return res.status(400).json({ error: 'Falta indicar la mensualidad' });
+  const forma = req.body.forma === 'transferencia' ? 'transferencia' : null;
+  if (!esMensualidad(req.body)) return res.status(400).json({ error: 'Falta indicar la mensualidad' });
   try {
-    const { rows } = await pool.query(
-      `SELECT make_date($3::int, $2::int, CASE WHEN a.dia_pago = 15 THEN 15 ELSE 1 END)
-                < (now() AT TIME ZONE 'America/Mexico_City')::date AS vencida,
-              EXISTS (SELECT 1 FROM pagos p JOIN mensualidades m ON m.id_pago = p.id_pago
-                      WHERE m.mes_correspondiente = ($2::int)::text AND m.anio = $3::int
-                        AND (p.num_control_alumno = a.num_control
-                             OR (p.num_control_alumno IS NULL AND p.num_control_responsable = a.num_control_responsable))) AS pagada
-       FROM alumnos a WHERE a.num_control = $1 AND a.num_control_responsable = $4`,
-      [num_control_alumno, mes, anio, req.user.id_responsable]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Alumno no encontrado' });
-    if (rows[0].pagada) return res.status(409).json({ error: 'La escuela ya registró ese pago' });
-    if (!rows[0].vencida) return res.status(400).json({ error: 'Esa mensualidad todavía no vence' });
+    const s = await situacion(pool, req.body, req.user.id_responsable);
+    if (!s) return res.status(404).json({ error: 'Alumno no encontrado' });
+    if (s.pagada) return res.status(409).json({ error: 'La escuela ya registró ese pago' });
+    if (!s.vencida && !(forma && s.se_puede)) return res.status(400).json({ error: 'Esa mensualidad todavía no vence' });
 
     // Tocar dos veces no duplica; si el maestro lo había descartado, vuelve a aparecerle
     const { rows: [aviso] } = await pool.query(
-      `INSERT INTO avisos_pago AS v (num_control_alumno, mes, anio) VALUES ($1,$2,$3)
+      `INSERT INTO avisos_pago AS v (num_control_alumno, mes, anio, forma) VALUES ($1,$2,$3,$4)
        ON CONFLICT (num_control_alumno, anio, mes) DO UPDATE
-         SET creado_en = CASE WHEN v.descartado_en IS NULL THEN v.creado_en ELSE now() END, descartado_en = NULL
+         SET creado_en = CASE WHEN v.descartado_en IS NULL THEN v.creado_en ELSE now() END, descartado_en = NULL,
+             forma = COALESCE(EXCLUDED.forma, v.forma)
        RETURNING *`,
-      [num_control_alumno, mes, anio]
+      [num_control_alumno, mes, anio, forma]
     );
     res.status(201).json(aviso);
+    push.luego('SELECT 1 FROM avisos_pago WHERE id_aviso = $1 AND descartado_en IS NULL', [aviso.id_aviso], () => push.aMaestros({
+      titulo: `${s.nombre.split(' ')[0]}: ${forma ? 'ya transfirieron' : 'ya pagaron'} ${nombreMes(mes, anio)}`,
+      texto: 'Lo avisó su familia. Revísalo y registra el cobro.', etiqueta: `aviso-${aviso.id_aviso}`
+    }));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al enviar el aviso' });
@@ -67,6 +65,12 @@ router.put('/:id(\\d+)/descartar', auth, allow('admin'), async (req, res) => {
     );
     if (!rows.length) return res.status(404).json({ error: 'Ese aviso ya no existe' });
     res.json(rows[0]);
+    if (rows[0].descartado_en) push.luego(
+      `SELECT a.num_control_responsable, split_part(a.nombre,' ',1) AS nombre, v.mes, v.anio
+       FROM avisos_pago v JOIN alumnos a ON a.num_control = v.num_control_alumno WHERE v.id_aviso = $1 AND v.descartado_en IS NOT NULL`,
+      [req.params.id],
+      (x) => push.aFamilia(x.num_control_responsable, { titulo: `No encontramos el pago de ${nombreMes(x.mes, x.anio)}`, texto: `Es la mensualidad de ${x.nombre}. Si ya la pagaste, avísanos otra vez o escríbenos.`, etiqueta: `aviso-${req.params.id}` })
+    );
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al actualizar el aviso' });

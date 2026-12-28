@@ -3,6 +3,7 @@ const bcrypt  = require('bcrypt');
 const pool    = require('../db/pool');
 const { auth } = require('../middleware/auth');
 const { rateLimit } = require('../middleware/rateLimit');
+const push = require('../push');
 const { normalizar, palabras, mismoNombre, nombreParecido, telefono10,
         problemaUsuario, problemaPass, sesionDe, paseRegistro, leerPase, huella } = require('../middleware/cuentas');
 
@@ -20,8 +21,20 @@ const recuperarLimiter = rateLimit({ windowMs: QUINCE_MIN, max: 6,  message: DEM
 const CUENTA = `SELECT u.*, r.nombre AS nombre_visible
                 FROM usuarios u LEFT JOIN responsables r ON r.num_control = u.num_control_responsable`;
 
+// El usuario se olvida; el teléfono no. Si dos familias tienen el mismo, entra la de esa contraseña
+async function porTelefono(username, password) {
+  const telefono = /^[\d\s()+.-]+$/.test(String(username)) && telefono10(username);
+  if (!telefono) return null;
+  const { rows } = await pool.query(
+    `${CUENTA} WHERE u.rol = 'responsable' AND u.registrado_en IS NOT NULL
+       AND right(regexp_replace(r.telefono, '\\D', '', 'g'), 10) = $1 ORDER BY u.id_usuario LIMIT 3`, [telefono]
+  );
+  for (const u of rows) if (await bcrypt.compare(password, u.password)) return u;
+  return null;
+}
+
 // POST /api/auth/login
-// Body: { username, password }
+// Body: { username, password } — username también puede ser el teléfono del padre
 router.post('/login', loginLimiter, async (req, res) => {
   const { username, password } = req.body;
   if (!username || typeof password !== 'string' || !password)
@@ -37,7 +50,7 @@ router.post('/login', loginLimiter, async (req, res) => {
         ORDER BY (LOWER(u.username) IN ($1, $2)) DESC LIMIT 1`,
       [normalizar(username), String(username).trim().toLowerCase()]
     );
-    const user = rows[0];
+    const user = rows[0] || await porTelefono(username, password);
     if (!user) return res.status(401).json({ error: 'Usuario o contraseña incorrectos' });
 
     const anterior  = user.rol === 'responsable' && !user.registrado_en;
@@ -170,7 +183,11 @@ router.post('/registro', enlaceLimiter, async (req, res) => {
            VALUES ($1, $2, $3, $4, $5, 'responsable', now()) RETURNING id_usuario`, valores);
     await client.query('COMMIT');
 
-    if (!confirmada) return res.status(202).json({ pendiente: true, username: usuario });
+    if (!confirmada) {
+      res.status(202).json({ pendiente: true, username: usuario });
+      push.aMaestros({ titulo: 'Una familia quiere entrar al portal', texto: `Eligió el usuario ${usuario}. Revisa si la conoces y confírmala.`, etiqueta: 'cuenta' });
+      return;
+    }
     const { rows: cuenta } = await pool.query(`${CUENTA} WHERE u.id_usuario = $1`, [rows[0].id_usuario]);
     res.status(201).json(sesionDe(cuenta[0]));
   } catch (err) {
@@ -201,6 +218,7 @@ router.post('/recuperar', recuperarLimiter, async (req, res) => {
     const cuenta = rows.find(r => r.es_usuario) || rows.find(r => mismoNombre(quien, r.nombre));
     if (cuenta) await pool.query('UPDATE usuarios SET recuperar_pedido_en = now() WHERE id_usuario = $1', [cuenta.id_usuario]);
     res.json({ ok: true });
+    if (cuenta) push.aMaestros({ titulo: 'Olvidaron su contraseña', texto: `Es la familia de ${cuenta.nombre.split(' ')[0]}. Mándale el enlace desde tu panel.`, etiqueta: 'cuenta' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'No se pudo enviar el aviso' });

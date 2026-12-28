@@ -30,6 +30,7 @@ app.use('/api/auth',       require('./routes/auth'));
 app.use('/api/alumnos',    require('./routes/alumnos'));
 app.use('/api/pagos',      require('./routes/pagos'));
 app.use('/api/avisos-pago', require('./routes/avisos'));
+app.use('/api/cobros',     require('./routes/cobros'));
 app.use('/api/examenes',   require('./routes/examenes'));
 app.use('/api/inventario', require('./routes/inventario'));
 app.use('/api/avances',    require('./routes/avances'));
@@ -43,6 +44,9 @@ app.use('/api/equipo',     require('./routes/equipo'));
 app.use('/api/eventos',    require('./routes/eventos'));
 app.use('/api/familias',   require('./routes/familias'));
 app.use('/api/ajustes',    require('./routes/ajustes'));
+app.use('/api/tablon',     require('./routes/tablon'));
+app.use('/api/faltas',     require('./routes/faltas'));
+app.use('/api/push',       require('./routes/push'));
 
 // ── Ruta de salud
 app.get('/health', (_, res) => res.json({ status: 'ok' }));
