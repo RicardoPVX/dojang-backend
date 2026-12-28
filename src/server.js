@@ -29,6 +29,7 @@ app.use(express.json());
 app.use('/api/auth',       require('./routes/auth'));
 app.use('/api/alumnos',    require('./routes/alumnos'));
 app.use('/api/pagos',      require('./routes/pagos'));
+app.use('/api/avisos-pago', require('./routes/avisos'));
 app.use('/api/examenes',   require('./routes/examenes'));
 app.use('/api/inventario', require('./routes/inventario'));
 app.use('/api/avances',    require('./routes/avances'));
