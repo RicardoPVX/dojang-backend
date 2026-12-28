@@ -13,27 +13,30 @@ function registrar(db, user, { id_pago, num_control_alumno, tipo, monto, concept
   );
 }
 
-// GET /api/pagos  — admin ve todos; responsable solo los suyos
+// GET /api/pagos  — admin ve todos; responsable solo los suyos.
+// "entregas" es el dinero que se fue recibiendo, con fecha y quién lo recibió: de ahí sale el recibo.
+// Los abonos que se deshicieron vienen en negativo
 router.get('/', auth, async (req, res) => {
+  const suyos = req.user.rol === 'responsable';
   try {
-    let query, params = [];
-    if (req.user.rol === 'responsable') {
-      query = `SELECT p.*, r.nombre AS responsable_nombre,
-                      m.mes_correspondiente, m.anio AS anio_correspondiente
-               FROM pagos p JOIN responsables r ON r.num_control = p.num_control_responsable
-               LEFT JOIN mensualidades m ON m.id_pago = p.id_pago
-               WHERE p.num_control_responsable = $1 ORDER BY p.fecha_pago DESC`;
-      params = [req.user.num_control_responsable || req.user.id_responsable];
-    } else {
-      query = `SELECT p.*, r.nombre AS responsable_nombre,
-                      m.mes_correspondiente, m.anio AS anio_correspondiente
-               FROM pagos p JOIN responsables r ON r.num_control = p.num_control_responsable
-               LEFT JOIN mensualidades m ON m.id_pago = p.id_pago
-               ORDER BY p.fecha_pago DESC`;
-    }
-    const { rows } = await pool.query(query, params);
+    const { rows } = await pool.query(
+      `SELECT p.*, r.nombre AS responsable_nombre, m.mes_correspondiente, m.anio AS anio_correspondiente, e.entregas
+       FROM pagos p JOIN responsables r ON r.num_control = p.num_control_responsable
+       LEFT JOIN mensualidades m ON m.id_pago = p.id_pago
+       LEFT JOIN (
+         SELECT v.id_pago, json_agg(json_build_object(
+                  'monto', CASE v.tipo WHEN 'abono_revertido' THEN -v.monto ELSE v.monto END,
+                  'fecha', v.fecha, 'recibio', u.nombre) ORDER BY v.id_movimiento) AS entregas
+         FROM movimientos_pago v LEFT JOIN usuarios u ON u.username = v.usuario
+         WHERE v.tipo IN ('cobro','abono','abono_revertido') AND v.monto > 0
+         GROUP BY v.id_pago
+       ) e ON e.id_pago = p.id_pago
+       ${suyos ? 'WHERE p.num_control_responsable = $1' : ''} ORDER BY p.fecha_pago DESC`,
+      suyos ? [req.user.num_control_responsable || req.user.id_responsable] : []
+    );
     res.json(rows);
   } catch (err) {
+    console.error(err);
     res.status(500).json({ error: 'Error al obtener pagos' });
   }
 });
